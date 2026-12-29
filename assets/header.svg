@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1280" height="420" viewBox="0 0 1280 420" role="img" aria-labelledby="title desc">
+  <title id="title">ptx-sim | Trace an INT8 tile on a CPU</title>
+  <desc id="desc">Global memory feeds a cp.async FIFO. XOR-swizzled shared memory
+  avoids conflicts across 32 banks. ldmatrix.x4 distributes registers across 32 warp
+  lanes. mma.sync produces a bit-exact integer accumulator.</desc>
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1.1" fill="#284059"/>
+    </pattern>
+    <linearGradient id="bg" x2="1" y2="0.6">
+      <stop stop-color="#0d2034"/><stop offset="1" stop-color="#081322"/>
+    </linearGradient>
+    <g id="row">
+      <rect width="68" height="9" rx="2"/><rect x="74" width="68" height="9" rx="2"/>
+    </g>
+    <g id="lane">
+      <rect width="15" height="18" rx="3"/><rect x="20" width="15" height="18" rx="3"/>
+      <rect x="40" width="15" height="18" rx="3"/><rect x="60" width="15" height="18" rx="3"/>
+      <rect x="80" width="15" height="18" rx="3"/><rect x="100" width="15" height="18" rx="3"/>
+      <rect x="120" width="15" height="18" rx="3"/><rect x="140" width="15" height="18" rx="3"/>
+    </g>
+    <path id="arrow" d="M0 0h151m-9-8 9 8-9 8" stroke="#90aabe" fill="none"
+          stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <style>
+      text {font-family:Arial,Helvetica,sans-serif;fill:#edf5ff}
+      .label {font-size:23px;font-weight:bold}
+      .code {font-family:Menlo,Consolas,monospace;font-size:18px;fill:#a8c9ea}
+      .mint {fill:#64efca}
+    </style>
+  </defs>
+  <rect width="1280" height="420" rx="22" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1278" height="418" rx="21" fill="url(#grid)" stroke="#294258"/>
+  <path d="M44 111H1236M44 344H1236" stroke="#324960"/>
+  <g transform="translate(48 36)" fill="#64efca">
+    <path d="M0 0h17L6 22h-6zM23 0h17L16 48H0zM46 0h16L38 48H22z"/>
+  </g>
+  <text x="128" y="78" font-size="54" font-weight="bold" letter-spacing="-2">ptx-sim</text>
+  <text x="1233" y="71" text-anchor="end" class="code">C++17   /   HEADER ONLY   /   v0.1.0</text>
+  <g transform="translate(65 152)" fill="#84bfff">
+    <use xlink:href="#row"/><use xlink:href="#row" y="13"/><use xlink:href="#row" y="26"/>
+    <use xlink:href="#row" y="39"/><use xlink:href="#row" y="52"/><use xlink:href="#row" y="65"/>
+    <use xlink:href="#row" y="78"/><use xlink:href="#row" y="91"/>
+  </g>
+  <g transform="translate(401 152)" fill="#61eac6">
+    <path d="M0 0h68v48H0zM74 52h68v48H74z"/>
+    <path fill="#256879" d="M74 0h68v48H74zM0 52h68v48H0z"/>
+    <path d="M0 11h142M0 24h142M0 37h142M0 63h142M0 76h142M0 89h142"
+          stroke="#0a1a2c" stroke-width="4"/>
+  </g>
+  <g transform="translate(730 154)" fill="#b9a2ff">
+    <use xlink:href="#lane"/><use xlink:href="#lane" y="26" fill="#877cc9"/>
+    <use xlink:href="#lane" y="52"/><use xlink:href="#lane" y="78" fill="#877cc9"/>
+  </g>
+  <g transform="translate(1071 152)">
+    <path d="M14 0H0V100H14M128 0H142V100H128" stroke="#ffc36d" fill="none" stroke-width="4"/>
+    <g font-size="27" text-anchor="middle" font-weight="bold">
+      <text x="42" y="36">32</text><text x="100" y="36">−7</text>
+      <text x="42" y="83">18</text><text x="100" y="83">42</text>
+    </g>
+  </g>
+  <g text-anchor="middle">
+    <use xlink:href="#arrow" x="228" y="209"/><use xlink:href="#arrow" x="561" y="209"/>
+    <use xlink:href="#arrow" x="902" y="209"/>
+    <text class="code" x="304" y="189">cp.async</text>
+    <text class="code" x="304" y="240">FIFO</text>
+    <text class="code" x="637" y="189">ldmatrix.x4</text>
+    <text class="code" x="977" y="189">mma.sync</text>
+    <text class="label" x="136" y="291">Global Memory</text>
+    <text class="label" x="472" y="291">Shared Memory</text>
+    <text class="label" x="808" y="291">Warp Lanes 0..31</text>
+    <text style="font-size:21px" class="label" x="1142" y="291">Bit-Exact Accumulator</text>
+    <text class="code" x="136" y="321">INT8 tiles</text>
+    <text class="code mint" x="472" y="321">32-Bank XOR Swizzle</text>
+    <text class="code" x="808" y="321">4 registers / lane</text>
+    <text class="code" x="1142" y="321">INT32</text>
+  </g>
+  <path d="M50 379l7 7 15-17" stroke="#64efca" stroke-width="4" fill="none"/>
+  <text x="89" y="386" class="code mint">0 Conflicts</text>
+  <text x="1233" y="386" class="code" text-anchor="end">Checked on Mac / CPU CI &amp; Lean 4</text>
+</svg>

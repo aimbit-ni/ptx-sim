@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use ptx-sim in your research or engineering, please cite it using these metadata."
+title: "ptx-sim: Header-Only C++17 Simulator for NVIDIA PTX Warp Collectives, Async Copies, and Tensor Core Kernels"
+type: software
+authors:
+  - family-names: "Ioannidis"
+    given-names: "Nikolaos"
+version: "0.1.0"
+date-released: 2026-12-29
+license: MIT
+url: "https://github.com/aimbit-ni/ptx-sim"
+repository-code: "https://github.com/aimbit-ni/ptx-sim"
+abstract: "Zero-dependency header-only C++17 CPU simulator for PTX warp collectives, staged cp.async pipelines, 32-bank shared-memory conflict detection, ldmatrix, and Ampere/Ada Tensor Core mma.sync instructions, accompanied by Lean 4 layout proofs."
+keywords:
+  - cuda
+  - ptx
+  - tensor-cores
+  - simulation
+  - cpp17
+  - header-only
+  - gpu-programming
+  - lean4
+  - formal-verification

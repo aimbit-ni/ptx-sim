@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: MIT
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  lean-proofs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Elan and the pinned Lean toolchain
+        shell: bash
+        run: |
+          cmp lean-toolchain formal/lean-toolchain
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh |
+            sh -s -- -y --default-toolchain "$(cat formal/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check layout proofs
+        run: lean formal/PtxLayoutVerify.lean
+
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, cxx: g++}
+          - {os: ubuntu-latest, cxx: clang++}
+          - {os: macos-latest, cxx: clang++}
+          - {os: windows-latest, cxx: ""}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake
+        env:
+          CXX: ${{ matrix.cxx }}
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --output-on-failure
+
+  sanitizers:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPTX_SIM_ENABLE_SANITIZERS=ON
+      - run: cmake --build build --parallel
+      - run: ctest --test-dir build --output-on-failure
+
+  fetchcontent-consumer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test external source and installed consumers
+        run: |
+          project=$(mktemp -d)
+          cd "$project"
+          cat > CMakeLists.txt <<'CMAKE'
+          # SPDX-License-Identifier: MIT
+          cmake_minimum_required(VERSION 3.20)
+          project(consumer LANGUAGES CXX)
+          if(USE_INSTALLED)
+            find_package(ptx_sim 0.1 CONFIG REQUIRED)
+          else()
+            include(FetchContent)
+            FetchContent_Declare(ptx_sim SOURCE_DIR "$ENV{GITHUB_WORKSPACE}")
+            FetchContent_MakeAvailable(ptx_sim)
+            if(PTX_SIM_BUILD_TESTS OR PTX_SIM_BUILD_EXAMPLES)
+              message(FATAL_ERROR "Unexpected subproject programs")
+            endif()
+          endif()
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE ptx_sim::ptx_sim)
+          CMAKE
+          cat > main.cpp <<'CPP'
+          // SPDX-License-Identifier: MIT
+          #include <iostream>
+          #include <ptx_sim/ptx_sim.hpp>
+          int main() {
+            using namespace ptx_sim;
+            Simulator sim;
+            sim.launch(1, 32, [] {
+              constexpr uint32_t v = 0x01010101;
+              uint32_t a[4]{v,v,v,v}, b[2]{v,v}, d[4]{};
+              mma_sync_m16n8k32_row_col_s32_s8_s8_s32(d,a,b,d);
+              for (auto x : d) if (x != 32) throw std::runtime_error("MMA");
+            });
+            return sim.stats().mma != 1;
+          }
+          CPP
+          cmake -S . -B source -DCMAKE_BUILD_TYPE=Release
+          cmake --build source
+          ./source/consumer
+          cmake --install source --prefix "$project/prefix"
+          cmake -S . -B installed -DUSE_INSTALLED=ON -DCMAKE_PREFIX_PATH="$project/prefix"
+          cmake --build installed
+          ./installed/consumer

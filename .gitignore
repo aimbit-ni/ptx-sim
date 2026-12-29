@@ -1,0 +1,55 @@
+# Build & test outputs
+/build*/
+/cmake-build-*/
+/out/
+/CMakeUserPresets.json
+/compile_commands.json
+/Testing/
+*.o
+*.obj
+*.exe
+*.ptx
+*.cubin
+*.dSYM/
+
+# macOS metadata
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes/
+.fseventsd/
+
+# Local agent state, proof runs & temporary directories
+.codex/
+.claude/
+.cursor/
+.gemini/
+.agent/
+.lake/
+.lean-path
+*.olean
+*.ilean
+*.trace
+traces/
+prompts/
+scratch/
+tmp/
+*.bak
+*.swp
+*~
+
+# Local IDE configuration
+.vscode/
+.idea/
+
+# Secrets and private keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*.json
+*.p12
+*.pfx
+id_rsa
+id_ed25519
