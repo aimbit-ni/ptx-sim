@@ -76,7 +76,7 @@ existing application target named `app`.
 include(FetchContent)
 FetchContent_Declare(ptx_sim
     GIT_REPOSITORY https://github.com/aimbit-ni/ptx-sim.git
-    GIT_TAG v0.2.0)
+    GIT_TAG v0.2.1)
 FetchContent_MakeAvailable(ptx_sim)
 target_link_libraries(app PRIVATE ptx_sim::ptx_sim)
 ```
@@ -118,7 +118,7 @@ so probes can stay in shared kernels.
 | Synchronization and votes | `__syncthreads`, `__syncwarp`, `activemask`, `ballot_sync`, `any_sync`, `all_sync`. Strict `sm_70+` masks: on a partial tail warp, pass `activemask()` instead of `~0u` |
 | Shuffles | `shfl_sync`, `shfl_xor_sync`, `shfl_up_sync`, `shfl_down_sync` on 32/64-bit trivially copyable values, power-of-two widths up to 32 |
 | Shared atomics | `atomic_add`, `atomic_max`, `atomic_min`, `atomic_exch`, `atomic_cas`, `atomic_and`, `atomic_or`, `atomic_xor` return the previous value |
-| `cp.async` | `cp_async_ca` (4/8/16 bytes), `cp_async_cg_16`, predicate zero-fill, `cp_async_commit_group`, `cp_async_wait_group(N)` or `<N>()`, `cp_async_wait_all` |
+| `cp.async` | `cp_async_ca` (4/8/16 bytes), `cp_async_cg_16`, predicate zero-fill, `cp_async_commit_group`, `cp_async_wait_group(N)` or `<N>()` with N in `0..7`, `cp_async_wait_all` |
 | Shared banks | `check_warp_smem_access(base, ptr, bytes, mask)` for 1/2/4/8/16 bytes with null, range and alignment checks, 32 banks, identical-word broadcasts, `bank_conflicts()` (`total_bank_conflicts`) and `wavefront_replays()` |
 | `ldmatrix.sync.aligned.m8n8` | x1, x2 and x4, both b16 and trans.b16. Lanes 0 through 8S−1 supply 16-byte-aligned rows |
 | `mma.sync` sm_80 INT8 | m16n8k16 and m16n8k32, all signed/unsigned pairs, wrapping or saturating S32 |
@@ -155,6 +155,9 @@ and [SM89](https://github.com/NVIDIA/cutlass/blob/main/include/cute/atom/mma_tra
   flagged conservatively, even if they order the read.
 - Misaligned copies or active matrix rows raise `std::invalid_argument`, as do
   null, out-of-range or misaligned probes. A false copy predicate ignores the source.
+- `cp_async_wait_group` enforces the PTX `0..7` bound on both host and device. The
+  template form rejects other counts with a `static_assert`. The runtime form raises
+  `std::invalid_argument` on the host and traps on the device.
 - `stats()` accumulates `ctas`, `barriers` (CTA and warp), `mma`, `ldmatrix`,
   `copies`, `total_bank_conflicts` and `wavefront_replays`. Use `reset_stats()`
   between measurements. For matrix loads and explicit probes,
@@ -204,7 +207,7 @@ Metadata is available in [CITATION.cff](CITATION.cff) (or via GitHub's *Cite thi
   author  = {Ioannidis, Nikolaos},
   title   = {ptx-sim: Header-Only C++17 Simulator for NVIDIA PTX Warp Collectives, Async Copies, and Tensor Core Kernels},
   year    = {2026},
-  version = {0.2.0},
+  version = {0.2.1},
   url     = {https://github.com/aimbit-ni/ptx-sim},
   license = {MIT}
 }

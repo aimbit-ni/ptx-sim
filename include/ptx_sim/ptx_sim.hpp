@@ -3,7 +3,7 @@
 // Independent clean-room simulator; not affiliated with or endorsed by NVIDIA Corporation.
 #pragma once
 
-#define PTX_SIM_VERSION "0.2.0"
+#define PTX_SIM_VERSION "0.2.1"
 #if defined(__SANITIZE_ADDRESS__) || defined(PTX_SIM_USE_STD_THREAD)
 #define PTX_SIM_ASAN 1
 #elif defined(__has_feature)
@@ -813,13 +813,13 @@ inline void cp_async_commit_group() {
     a.ends.push_back(a.ops.size());
 }
 inline void cp_async_wait_group(int n) {
-    if (n < 0)
-        throw std::invalid_argument("negative wait_group");
+    if (n < 0 || n > 7)
+        throw std::invalid_argument("cp.async.wait_group count out of 0..7 range");
     auto& c = detail::context();
     c.fiber().async.wait(size_t(n), c.retired, c.id, c.inflight);
 }
 template <int N> void cp_async_wait_group() {
-    static_assert(N >= 0);
+    static_assert(N >= 0 && N <= 7, "cp.async.wait_group count out of 0..7 range");
     cp_async_wait_group(N);
 }
 inline void cp_async_wait_all() {

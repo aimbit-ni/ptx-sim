@@ -194,6 +194,108 @@ void in_flight() {
     });
 }
 
+void wait_group_bounds() {
+    alignas(16) uint32_t src[8][4]{}, dst[8][4]{};
+    for (unsigned i = 0; i < 8; ++i)
+        src[i][0] = i + 1;
+    auto issue = [&](unsigned i) {
+        cp_async_cg_16(dst[i], src[i]);
+        cp_async_commit_group();
+    };
+    Simulator sim;
+    for (unsigned pending = 0; pending <= 7; ++pending) {
+        std::memset(dst, 0, sizeof dst);
+        sim.launch(1, 1, [&] {
+            for (unsigned i = 0; i < pending; ++i)
+                issue(i);
+            cp_async_wait_group<7>();
+            cp_async_wait_group(7);
+            for (unsigned i = 0; i < pending; ++i)
+                CHECK(dst[i][0] == 0); // At most seven groups pending: nothing retires.
+            cp_async_wait_all();
+            for (unsigned i = 0; i < pending; ++i)
+                CHECK(dst[i][0] == i + 1);
+        });
+    }
+    // An eighth group retires exactly the oldest one.
+    auto eighth = [&](auto wait) {
+        std::memset(dst, 0, sizeof dst);
+        sim.launch(1, 1, [&] {
+            for (unsigned i = 0; i < 8; ++i)
+                issue(i);
+            wait();
+            for (unsigned i = 0; i < 8; ++i)
+                CHECK(dst[i][0] == (i == 0 ? 1 : 0));
+            cp_async_wait_all();
+        });
+    };
+    eighth([] { cp_async_wait_group<7>(); });
+    eighth([] { cp_async_wait_group(7); });
+    for (int n : {-1, 8, 100})
+        expect<std::invalid_argument>(
+            [&] { sim.launch(1, 1, [&] { cp_async_wait_group(n); }); });
+}
+
+void same_destination() {
+    alignas(16) uint32_t src[2][4]{}, dst[4]{};
+    for (bool commit : {false, true})
+        hazard("overlapping in-flight cp.async", [&] {
+            Simulator sim;
+            sim.launch(1, 1, [&] {
+                cp_async_cg_16(dst, src[0]);
+                if (commit)
+                    cp_async_commit_group();
+                cp_async_cg_16(dst, src[1]);
+                cp_async_wait_all();
+            });
+        });
+}
+
+// Two stages, one group per tile, one row per lane. Sums every row of every tile.
+void double_buffered(Simulator& sim, unsigned tiles) {
+    struct alignas(16) Row {
+        uint32_t x[4];
+    };
+    std::vector<Row> src(32 * tiles + 1);
+    for (unsigned i = 0; i < 32 * tiles; ++i)
+        src[i].x[0] = i + 1;
+    Row stages[2][32]{};
+    uint32_t sums[32]{};
+    sim.reset_stats();
+    sim.launch(1, 32, [&] {
+        unsigned l = threadIdx.x, peer = (l + 1) % 32;
+        auto prefetch = [&](unsigned tile) {
+            cp_async_cg_16(&stages[tile % 2][l], &src[32 * tile + l]);
+            cp_async_commit_group();
+        };
+        if (tiles)
+            prefetch(0);
+        for (unsigned i = 0; i < tiles; ++i) {
+            bool more = i + 1 < tiles;
+            if (more)
+                prefetch(i + 1);
+            cp_async_wait_group(more ? 1 : 0);
+            __syncthreads();
+            sums[l] += stages[i % 2][peer].x[0];
+            __syncthreads(); // All readers are done before this stage is reused.
+        }
+    });
+    CHECK(sim.stats().copies == 32 * tiles);
+    for (unsigned l = 0; l < 32; ++l) {
+        uint32_t expected = 0;
+        for (unsigned i = 0; i < tiles; ++i)
+            expected += 32 * i + (l + 1) % 32 + 1;
+        CHECK(sums[l] == expected);
+    }
+}
+void pipelines() {
+    Simulator sim;
+    for (unsigned tiles : {1, 2, 5})
+        double_buffered(sim, tiles);
+    double_buffered(sim, 0);
+    CHECK(sim.stats().copies == 0 && sim.stats().ctas == 1);
+}
+
 void schedules() {
     Simulator sim;
     CHECK(sim.schedule() == Schedule::fifo);
@@ -246,6 +348,9 @@ int main() {
     shuffles();
     visibility();
     in_flight();
+    wait_group_bounds();
+    same_destination();
+    pipelines();
     schedules();
     repeated_launches();
     Simulator sim;
