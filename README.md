@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/aimbit-ni/ptx-sim/actions/workflows/ci.yml/badge.svg)](https://github.com/aimbit-ni/ptx-sim/actions/workflows/ci.yml)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-32689b)](CMakeLists.txt)
-[![Lean 4](https://img.shields.io/badge/Lean_4-19_proofs-227c69)](formal/)
+[![Lean 4](https://img.shields.io/badge/Lean_4-verified-227c69)](https://github.com/aimbit-ni/math/tree/main/entries/ptx-sim-verification)
 [![MIT](https://img.shields.io/badge/license-MIT-7258aa)](LICENSE)
 
 **Debug a Tensor Core kernel on your laptop.** Run the C++ body of a warp,
@@ -76,14 +76,14 @@ existing application target named `app`.
 include(FetchContent)
 FetchContent_Declare(ptx_sim
     GIT_REPOSITORY https://github.com/aimbit-ni/ptx-sim.git
-    GIT_TAG v0.1.0)
+    GIT_TAG v0.2.0)
 FetchContent_MakeAvailable(ptx_sim)
 target_link_libraries(app PRIVATE ptx_sim::ptx_sim)
 ```
 
 For an installed package, set `PREFIX` to an install directory, then run
 `cmake -S . -B build` and `cmake --install build --prefix "$PREFIX"`. Use
-`find_package(ptx_sim 0.1 CONFIG REQUIRED)` and the same target. Set
+`find_package(ptx_sim 0.2 CONFIG REQUIRED)` and the same target. Set
 `CMAKE_PREFIX_PATH` to the install prefix if needed. The options
 `PTX_SIM_BUILD_TESTS` and `PTX_SIM_BUILD_EXAMPLES` default off in subprojects.
 `PTX_SIM_ENABLE_SANITIZERS=ON` enables both sanitizers with recovery disabled.
@@ -105,19 +105,24 @@ The device build emits a kernel object. Use `sm_89` or later for FP8. Supply
 valid, aligned device addresses and a group wait immediate from 0 to 7.
 Host-only instrumentation and exception diagnostics stay outside device code.
 
+The bridge also provides `activemask`, the decoders `fp16_to_f32`,
+`bf16_to_f32`, `e4m3fn_to_f32` and `e5m2_to_f32`, and 64-bit integer atomics
+on LP64 Linux. `check_warp_smem_access` compiles to a zero-cost no-op there,
+so probes can stay in shared kernels.
+
 ## Instruction matrix
 
 | Family | Host operations and formats |
 |---|---|
-| Launch | `Simulator::launch(grid, block, callable)`, `dim3`, `threadIdx`, `blockIdx`, `blockDim`, `gridDim`, up to 1,024 threads per CTA |
-| Synchronization and votes | `__syncthreads`, `__syncwarp`, `ballot_sync`, `any_sync`, `all_sync` |
+| Launch | `Simulator::launch(grid, block, callable)`, `dim3`, `threadIdx`, `blockIdx`, `blockDim`, `gridDim`, up to 1,024 threads per CTA, `Simulator::set_schedule(Schedule::{fifo, reverse, round_robin_warps})` |
+| Synchronization and votes | `__syncthreads`, `__syncwarp`, `activemask`, `ballot_sync`, `any_sync`, `all_sync`. Strict `sm_70+` masks: on a partial tail warp, pass `activemask()` instead of `~0u` |
 | Shuffles | `shfl_sync`, `shfl_xor_sync`, `shfl_up_sync`, `shfl_down_sync` on 32/64-bit trivially copyable values, power-of-two widths up to 32 |
 | Shared atomics | `atomic_add`, `atomic_max`, `atomic_min`, `atomic_exch`, `atomic_cas`, `atomic_and`, `atomic_or`, `atomic_xor` return the previous value |
 | `cp.async` | `cp_async_ca` (4/8/16 bytes), `cp_async_cg_16`, predicate zero-fill, `cp_async_commit_group`, `cp_async_wait_group(N)` or `<N>()`, `cp_async_wait_all` |
-| Shared banks | `check_warp_smem_access(base, ptr, bytes, mask)` for 1/2/4/8/16 bytes, 32 banks, identical-word broadcasts |
+| Shared banks | `check_warp_smem_access(base, ptr, bytes, mask)` for 1/2/4/8/16 bytes with null, range and alignment checks, 32 banks, identical-word broadcasts, `bank_conflicts()` (`total_bank_conflicts`) and `wavefront_replays()` |
 | `ldmatrix.sync.aligned.m8n8` | x1, x2 and x4, both b16 and trans.b16. Lanes 0 through 8S−1 supply 16-byte-aligned rows |
 | `mma.sync` sm_80 INT8 | m16n8k16 and m16n8k32, all signed/unsigned pairs, wrapping or saturating S32 |
-| `mma.sync` sm_80 INT4 | m16n8k64, S4×S4 and U4×U4, wrapping or saturating S32 |
+| `mma.sync` sm_80 INT4 | m16n8k64, all signed/unsigned pairs (`s4`/`u4`), wrapping or saturating S32 |
 | `mma.sync` sm_80 floating | m16n8k16, F16×F16 and BF16×BF16, F32 accumulation |
 | `mma.sync` sm_89 floating | m16n8k32, all E4M3FN/E5M2 pairs, F32 accumulation |
 | Decoders | `fp16_to_f32`, `bf16_to_f32`, `e4m3fn_to_f32`, `e5m2_to_f32` |
@@ -132,14 +137,33 @@ and [SM89](https://github.com/NVIDIA/cutlass/blob/main/include/cute/atom/mma_tra
 
 ## What the simulator checks
 
-- The scheduler runs one lane at a time in deterministic FIFO order. Divergent
-  rendezvous, inactive shuffle sources and outstanding copies at CTA exit raise
-  `std::logic_error`. Misaligned copies or active matrix rows raise
-  `std::invalid_argument`. A false copy predicate ignores the source.
+- The scheduler runs one lane at a time in a deterministic order. `set_schedule`
+  picks the order in which lanes start a CTA and leave `__syncthreads`: `fifo`
+  (default), `reverse` or `round_robin_warps`. Running a kernel under all three
+  helps expose code that depends on lane order.
+- Divergent rendezvous, inactive shuffle sources and outstanding copies at CTA
+  exit raise `std::logic_error`. So does a collective mask that names lanes
+  missing from an incomplete warp, the strict reading of the `sm_70+` rules.
+  `activemask()` returns the lanes that exist in the warp. It does not track
+  divergent control flow.
+- `ldmatrix` and `check_warp_smem_access` raise `std::logic_error` when they read
+  a `cp.async` target that is still in flight, or one that another thread wrote
+  and no barrier has published. `__syncthreads` publishes to the CTA and
+  `__syncwarp` to the lanes in its mask, provided the writer is one of them. A
+  `cp_async` that overlaps any copy in flight, or an unpublished copy of another
+  thread, is rejected as well. Chained partial-mask `__syncwarp` barriers are
+  flagged conservatively, even if they order the read.
+- Misaligned copies or active matrix rows raise `std::invalid_argument`, as do
+  null, out-of-range or misaligned probes. A false copy predicate ignores the source.
 - `stats()` accumulates `ctas`, `barriers` (CTA and warp), `mma`, `ldmatrix`,
-  `copies` and `total_bank_conflicts`. Use `reset_stats()` between measurements.
-  Conflicts count additional distinct words per bank per wavefront for matrix
-  loads and explicit probes. Ordinary C++ memory accesses are invisible.
+  `copies`, `total_bank_conflicts` and `wavefront_replays`. Use `reset_stats()`
+  between measurements. For matrix loads and explicit probes,
+  `total_bank_conflicts` counts additional distinct words over all banks, while
+  `wavefront_replays` counts the additional passes of the worst bank in each
+  wavefront. The row-major load above has 16 conflicts but one replay per
+  wavefront. As in Nsight Compute's N-way metric, a conflict-free access takes a
+  single pass. The counts are not calibrated against hardware counters.
+  Ordinary C++ memory accesses are invisible.
 - Integer products are bit-exact for the modeled arithmetic. Floating formats
   decode to binary32 and accumulate with sequential `std::fma`. GPU rounding
   trees, scheduling, cache timing and arbitrary data races are outside the model.
@@ -159,9 +183,10 @@ MultiFloat GEMM ran **13,260 times and matched 25,958,988 (25.96M) exact
 suite uses the [MultiFloat sources](https://zenodo.org/records/25727245).
 The six bundled programs run independently of it.
 
-The [Lean 4 showcase](formal/) proves fragment coverage and uniqueness,
-transpose involution and conflict freedom for two XOR layouts. The proofs
-cover the mathematical maps. Tests connect those maps to the C++ implementation.
+[Formal verification in Lean 4](https://github.com/aimbit-ni/math/tree/main/entries/ptx-sim-verification) holds over 600 proofs in stock Lean 4 with zero external imports. They cover Tensor Core fragment bijections, XOR bank swizzles and replay counters,
+PTX `shfl.sync` 5-bit `b[4:0]` semantics, integer dot-product bounds, small-float decoders, `cp.async` group queues,
+shared-memory hazard detection, double-buffered pipelines, and incomplete-warp masks.
+The proofs cover mathematical models. Tests connect those models to the C++ implementation.
 
 | If you need to… | Start with |
 |---|---|
@@ -179,7 +204,7 @@ Metadata is available in [CITATION.cff](CITATION.cff) (or via GitHub's *Cite thi
   author  = {Ioannidis, Nikolaos},
   title   = {ptx-sim: Header-Only C++17 Simulator for NVIDIA PTX Warp Collectives, Async Copies, and Tensor Core Kernels},
   year    = {2026},
-  version = {0.1.0},
+  version = {0.2.0},
   url     = {https://github.com/aimbit-ni/ptx-sim},
   license = {MIT}
 }

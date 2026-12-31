@@ -5,12 +5,12 @@ type: software
 authors:
   - family-names: "Ioannidis"
     given-names: "Nikolaos"
-version: "0.1.0"
-date-released: 2026-12-29
+version: "0.2.0"
+date-released: 2026-12-31
 license: MIT
 url: "https://github.com/aimbit-ni/ptx-sim"
 repository-code: "https://github.com/aimbit-ni/ptx-sim"
-abstract: "Zero-dependency header-only C++17 CPU simulator for PTX warp collectives, staged cp.async pipelines, 32-bank shared-memory conflict detection, ldmatrix, and Ampere/Ada Tensor Core mma.sync instructions, accompanied by Lean 4 layout proofs."
+abstract: "Zero-dependency header-only C++17 CPU simulator for PTX warp collectives, staged cp.async pipelines, 32-bank shared-memory conflict detection, ldmatrix, and Ampere/Ada Tensor Core mma.sync instructions."
 keywords:
   - cuda
   - ptx
@@ -19,5 +19,3 @@ keywords:
   - cpp17
   - header-only
   - gpu-programming
-  - lean4
-  - formal-verification

@@ -5,20 +5,6 @@ permissions:
   contents: read
 
 jobs:
-  lean-proofs:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Elan and the pinned Lean toolchain
-        shell: bash
-        run: |
-          cmp lean-toolchain formal/lean-toolchain
-          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh |
-            sh -s -- -y --default-toolchain "$(cat formal/lean-toolchain)"
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Check layout proofs
-        run: lean formal/PtxLayoutVerify.lean
-
   release:
     strategy:
       fail-fast: false
@@ -64,7 +50,7 @@ jobs:
           cmake_minimum_required(VERSION 3.20)
           project(consumer LANGUAGES CXX)
           if(USE_INSTALLED)
-            find_package(ptx_sim 0.1 CONFIG REQUIRED)
+            find_package(ptx_sim 0.2 CONFIG REQUIRED)
           else()
             include(FetchContent)
             FetchContent_Declare(ptx_sim SOURCE_DIR "$ENV{GITHUB_WORKSPACE}")

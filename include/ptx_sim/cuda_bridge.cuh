@@ -17,6 +17,11 @@
 #endif
 #define PTX_SIM_DEVICE __device__ __forceinline__
 namespace ptx_sim {
+PTX_SIM_DEVICE uint32_t activemask() {
+    return __activemask();
+}
+// Shared-memory hazards and bank conflicts are modeled by the simulator only.
+PTX_SIM_DEVICE void check_warp_smem_access(const void*, const void*, size_t, uint32_t = ~0u) {}
 PTX_SIM_DEVICE uint32_t ballot_sync(uint32_t m, bool p) {
     return __ballot_sync(m, p);
 }
@@ -41,20 +46,56 @@ PTX_BRIDGE_SHFL(shfl_up_sync)
 PTX_BRIDGE_SHFL(shfl_down_sync)
 PTX_BRIDGE_SHFL(shfl_xor_sync)
 #undef PTX_BRIDGE_SHFL
-#define PTX_BRIDGE_ATOM(NAME, OP)                                                                  \
+// CUDA declares 64-bit atomics on (unsigned) long long, while LP64 Linux defines
+// uint64_t as unsigned long. Only min and max depend on the sign.
+template <class T, bool Ordered>
+using atomic_word = std::conditional_t<
+    std::is_integral_v<T> && sizeof(T) == 8 && sizeof(unsigned long long) == 8,
+    std::conditional_t<Ordered && std::is_signed_v<T>, long long, unsigned long long>, T>;
+#define PTX_BRIDGE_ATOM(NAME, OP, ORDERED)                                                         \
     template <class T> PTX_SIM_DEVICE T atomic_##NAME(T* p, T x) {                                 \
-        return atomic##OP(p, x);                                                                   \
+        using W = atomic_word<T, ORDERED>;                                                         \
+        return T(atomic##OP(reinterpret_cast<W*>(p), W(x)));                                       \
     }
-PTX_BRIDGE_ATOM(add, Add)
-PTX_BRIDGE_ATOM(max, Max)
-PTX_BRIDGE_ATOM(min, Min)
-PTX_BRIDGE_ATOM(exch, Exch)
-PTX_BRIDGE_ATOM(and, And)
-PTX_BRIDGE_ATOM(or, Or)
-PTX_BRIDGE_ATOM(xor, Xor)
+PTX_BRIDGE_ATOM(add, Add, false)
+PTX_BRIDGE_ATOM(max, Max, true)
+PTX_BRIDGE_ATOM(min, Min, true)
+PTX_BRIDGE_ATOM(exch, Exch, false)
+PTX_BRIDGE_ATOM(and, And, false)
+PTX_BRIDGE_ATOM(or, Or, false)
+PTX_BRIDGE_ATOM(xor, Xor, false)
 #undef PTX_BRIDGE_ATOM
 template <class T> PTX_SIM_DEVICE T atomic_cas(T* p, T v, T x) {
-    return atomicCAS(p, v, x);
+    using W = atomic_word<T, false>;
+    return T(atomicCAS(reinterpret_cast<W*>(p), W(v), W(x)));
+}
+
+// Same bits as the simulator's decoder, including signed zero and NaN payloads.
+template <unsigned E, unsigned M, bool Finite = false>
+PTX_SIM_DEVICE float decode_f32(uint32_t x) {
+    constexpr unsigned maxExp = (1u << E) - 1, bias = maxExp / 2;
+    uint32_t sign = (x >> (E + M)) << 31, mant = x & ((1u << M) - 1), exp = (x >> M) & maxExp;
+    if (exp == maxExp && (!Finite || mant == (1u << M) - 1))
+        return __uint_as_float(sign | 0x7f800000u | (mant << (23 - M)));
+    if (!exp) {
+        if (!mant)
+            return __uint_as_float(sign);
+        float sub = ldexpf(float(mant), 1 - int(bias) - int(M));
+        return sign ? -sub : sub;
+    }
+    return __uint_as_float(sign | ((exp + 127 - bias) << 23) | (mant << (23 - M)));
+}
+PTX_SIM_DEVICE float fp16_to_f32(uint16_t x) {
+    return decode_f32<5, 10>(x);
+}
+PTX_SIM_DEVICE float bf16_to_f32(uint16_t x) {
+    return __uint_as_float(uint32_t(x) << 16);
+}
+PTX_SIM_DEVICE float e4m3fn_to_f32(uint8_t x) {
+    return decode_f32<4, 3, true>(x);
+}
+PTX_SIM_DEVICE float e5m2_to_f32(uint8_t x) {
+    return decode_f32<5, 2>(x);
 }
 
 PTX_SIM_DEVICE void cp_async_cg_16(void* d, const void* s, bool pred = true) {
@@ -163,6 +204,8 @@ PTX_BRIDGE_INTS(32, s8, u8, 2)
 PTX_BRIDGE_INTS(32, u8, s8, 2)
 PTX_BRIDGE_INTS(32, u8, u8, 2)
 PTX_BRIDGE_INTS(64, s4, s4, 2)
+PTX_BRIDGE_INTS(64, s4, u4, 2)
+PTX_BRIDGE_INTS(64, u4, s4, 2)
 PTX_BRIDGE_INTS(64, u4, u4, 2)
 #undef PTX_BRIDGE_INTS
 #undef PTX_BRIDGE_I

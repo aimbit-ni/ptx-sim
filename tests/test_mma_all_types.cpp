@@ -102,6 +102,8 @@ int main() {
     INT_CASE(32, 8, u8, s8, false, true);
     INT_CASE(32, 8, u8, u8, false, false);
     INT_CASE(64, 4, s4, s4, true, true);
+    INT_CASE(64, 4, s4, u4, true, false);
+    INT_CASE(64, 4, u4, s4, false, true);
     INT_CASE(64, 4, u4, u4, false, false);
     Encoding f16{0x3c00, 0xbc00, 0x3800, 0x1p-24f}, bf16{0x3f80, 0xbf80, 0x3f00, 0x1p-133f};
     Encoding e4m3{0x38, 0xb8, 0x30, 0x1p-9f}, e5m2{0x3c, 0xbc, 0x38, 0x1p-16f};
@@ -111,7 +113,7 @@ int main() {
     FP_CASE(32, e4m3, e5m2);
     FP_CASE(32, e5m2, e4m3);
     FP_CASE(32, e5m2, e5m2);
-    CHECK(sim.stats().mma == 32);
+    CHECK(sim.stats().mma == 36);
     CHECK(std::signbit(fp16_to_f32(0x8000)) && fp16_to_f32(0x8001) == -0x1p-24f);
     CHECK(fp16_to_f32(0x7bff) == 65504 && std::isinf(fp16_to_f32(0xfc00)));
     CHECK(std::isnan(fp16_to_f32(0x7e01)) && bf16_to_f32(1) == 0x1p-133f);

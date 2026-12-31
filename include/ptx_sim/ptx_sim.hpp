@@ -3,7 +3,7 @@
 // Independent clean-room simulator; not affiliated with or endorsed by NVIDIA Corporation.
 #pragma once
 
-#define PTX_SIM_VERSION "0.1.0"
+#define PTX_SIM_VERSION "0.2.0"
 #if defined(__SANITIZE_ADDRESS__) || defined(PTX_SIM_USE_STD_THREAD)
 #define PTX_SIM_ASAN 1
 #elif defined(__has_feature)
@@ -67,7 +67,10 @@ struct dim3 {
 inline thread_local dim3 threadIdx, blockIdx, blockDim, gridDim;
 struct Stats {
     uint64_t ctas = 0, barriers = 0, mma = 0, ldmatrix = 0, copies = 0, total_bank_conflicts = 0;
+    uint64_t wavefront_replays = 0;
 };
+// Order in which lanes start a CTA and leave __syncthreads().
+enum class Schedule { fifo, reverse, round_robin_warps };
 
 namespace detail {
 template <class To, class From> To bits(From x) {
@@ -170,19 +173,37 @@ inline float e5m2_to_f32(uint8_t x) {
 namespace detail {
 struct Copy {
     void* dst;
+    uintptr_t addr;
     size_t bytes;
     unsigned char data[16];
 };
+// A landed copy stays visible only to its writer until a barrier publishes it.
+struct RetiredCopy {
+    uintptr_t addr;
+    size_t bytes;
+    unsigned writer;
+    uint32_t warp_visible;
+    bool visible_to(unsigned tid) const {
+        return writer == tid || (writer / 32 == tid / 32 && (warp_visible & (1u << (tid % 32))));
+    }
+};
+inline bool overlaps(uintptr_t a, size_t alen, uintptr_t b, size_t blen) {
+    return a < b + blen && b < a + alen;
+}
 struct Async {
     std::vector<Copy> ops;
     std::vector<size_t> ends;
-    void wait(size_t n) {
+    void wait(size_t n, std::vector<RetiredCopy>& retired, unsigned tid, size_t& inflight) {
         if (ends.size() <= n)
             return;
         size_t groups = ends.size() - n, count = ends[groups - 1];
-        for (size_t i = 0; i < count; ++i)
-            std::memcpy(ops[i].dst, ops[i].data, ops[i].bytes);
+        for (size_t i = 0; i < count; ++i) {
+            auto& op = ops[i];
+            std::memcpy(op.dst, op.data, op.bytes);
+            retired.push_back({op.addr, op.bytes, tid, 1u << (tid % 32)});
+        }
         ops.erase(ops.begin(), ops.begin() + count);
+        inflight -= count;
         ends.erase(ends.begin(), ends.begin() + groups);
         for (auto& end : ends)
             end -= count;
@@ -248,20 +269,74 @@ extern "C" [[noreturn]] void switch_stack(jmp_buf, int) asm("_longjmp");
 }
 #endif
 
-// Only the selected lane executes. All backends share one FIFO scheduler,
+// Only the selected lane executes. All backends share one ready queue,
 // including its deadlock detection and deterministic ordering of atomics.
 struct Context {
     Stats stats;
     std::vector<std::unique_ptr<Fiber>> pool;
     std::vector<Warp> warps;
+    std::vector<RetiredCopy> retired; // Since the last CTA barrier.
+    size_t inflight = 0;              // Unretired cp.async copies, summed over the pool.
     std::function<void()> kernel;
     std::exception_ptr error;
     unsigned id = 0, count = 0, finished = 0, arrived = 0, head = 0, tail = 0;
     unsigned queue[1024]{};
+    Schedule schedule = Schedule::fifo;
+    dim3 launch_grid{}, launch_block{};
     Fiber& fiber() { return *pool[id]; }
     Warp& warp() { return warps[id / 32]; }
     unsigned lane() const { return id % 32; }
     void enqueue(unsigned i) { queue[tail++ & 1023] = i; }
+    void enqueue_all(int skip = -1) {
+        auto add = [&](unsigned i) {
+            if (i < count && int(i) != skip)
+                enqueue(i);
+        };
+        if (schedule == Schedule::round_robin_warps) {
+            for (unsigned l = 0; l < 32; ++l)
+                for (unsigned w = 0; w < (count + 31) / 32; ++w)
+                    add(32 * w + l);
+        } else
+            for (unsigned i = 0; i < count; ++i)
+                add(schedule == Schedule::reverse ? count - 1 - i : i);
+    }
+    template <class Visit> void overlapping_ops(uintptr_t addr, size_t bytes, Visit visit) {
+        if (!inflight)
+            return;
+        for (unsigned u = 0; u < count; ++u)
+            for (auto& op : pool[u]->async.ops)
+                if (overlaps(addr, bytes, op.addr, op.bytes))
+                    visit();
+    }
+    void check_smem_write(uintptr_t addr, size_t bytes, unsigned tid) {
+        if (!inflight && retired.empty())
+            return;
+        overlapping_ops(addr, bytes, [] {
+            throw std::logic_error("overlapping in-flight cp.async");
+        });
+        for (auto& r : retired)
+            if (overlaps(addr, bytes, r.addr, r.bytes) && !r.visible_to(tid))
+                throw std::logic_error("unsynchronized cp.async overwrite");
+    }
+    // Nonzero warp_consumers: a collective read by those lanes of the reader's warp.
+    void check_smem_read(uintptr_t addr, size_t bytes, unsigned reader_tid,
+                         uint32_t warp_consumers) {
+        if (!inflight && retired.empty())
+            return;
+        overlapping_ops(addr, bytes, [] {
+            throw std::logic_error("shared read races with unretired cp.async");
+        });
+        for (auto& r : retired) {
+            if (!overlaps(addr, bytes, r.addr, r.bytes))
+                continue;
+            bool visible = warp_consumers
+                               ? r.writer / 32 == reader_tid / 32 &&
+                                     (r.warp_visible & warp_consumers) == warp_consumers
+                               : r.visible_to(reader_tid);
+            if (!visible)
+                throw std::logic_error("cross-thread read of cp.async without barrier");
+        }
+    }
     void execute() {
         try {
             kernel();
@@ -277,6 +352,7 @@ struct Context {
     bool stopping = false, idle = true;
     dim3 block;
     struct Cancel {};
+    ~Context() { close(); }
     bool await(Fiber& f, std::unique_lock<std::mutex>& lock) {
         f.ready.wait(lock, [&] { return stopping || f.runnable; });
         f.runnable = false;
@@ -288,14 +364,14 @@ struct Context {
     }
     void grow() {
         auto& f = fiber();
-        f.worker = std::thread([this, &f, grid = gridDim, size = blockDim] {
+        f.worker = std::thread([this, &f] {
             cur = this;
-            gridDim = grid;
-            blockDim = size;
             std::unique_lock<std::mutex> lock(mutex);
             while (await(f, lock)) {
                 threadIdx = f.idx;
                 blockIdx = block;
+                gridDim = launch_grid;
+                blockDim = launch_block;
                 lock.unlock();
                 execute();
                 lock.lock();
@@ -332,6 +408,7 @@ struct Context {
         pool.clear();
         stopping = false;
     }
+    void finish_launch() {} // Keep the workers for the next launch.
 #elif defined(_WIN32)
     void* host = nullptr;
     bool converted = false;
@@ -348,11 +425,12 @@ struct Context {
     }
     void yield() { SwitchToFiber(host); }
     void resume() { SwitchToFiber(fiber().handle); }
-    void close() {
+    void finish_launch() {
         if (converted)
             ConvertFiberToThread();
         converted = false;
     }
+    void close() { finish_launch(); }
 #else
     jmp_buf host;
     void yield() {
@@ -408,6 +486,7 @@ struct Context {
 #if defined(__APPLE__)
 #pragma GCC diagnostic pop
 #endif
+    void finish_launch() {}
     void close() {}
 #endif
     bool cancelling = false;
@@ -441,6 +520,8 @@ struct Context {
         }
 #endif
         count = n;
+        launch_grid = gridDim;
+        launch_block = blockDim;
         while (pool.size() < n) {
             id = unsigned(pool.size());
             pool.emplace_back(std::make_unique<Fiber>());
@@ -456,8 +537,9 @@ struct Context {
     }
     void run() {
         head = tail = finished = arrived = 0;
-        for (unsigned i = 0; i < count; ++i)
-            enqueue(i);
+        retired.clear();
+        inflight = 0;
+        enqueue_all();
         while (head != tail) {
             id = queue[head++ & 1023];
             threadIdx = fiber().idx;
@@ -477,7 +559,8 @@ struct Context {
     }
     template <class Complete> void sync(uint32_t mask, int kind, Complete complete) {
         Warp& w = warp();
-        mask &= w.active;
+        if (mask & ~w.active)
+            throw std::logic_error("sync mask names lanes outside blockDim");
         uint32_t bit = 1u << lane();
         if (!(mask & bit))
             throw std::logic_error("caller outside sync mask");
@@ -522,7 +605,10 @@ class Simulator {
   public:
     const Stats& stats() const { return ctx.stats; }
     uint64_t bank_conflicts() const { return stats().total_bank_conflicts; }
+    uint64_t wavefront_replays() const { return stats().wavefront_replays; }
     void reset_stats() { ctx.stats = {}; }
+    void set_schedule(Schedule s) { ctx.schedule = s; }
+    Schedule schedule() const { return ctx.schedule; }
     template <class Kernel> void launch(dim3 grid, dim3 block, Kernel&& kernel) {
         if (detail::cur)
             throw std::logic_error("nested launch");
@@ -548,27 +634,37 @@ class Simulator {
             ctx.kernel = {};
             ctx.pool.clear();
             ctx.warps.clear();
+            ctx.retired.clear();
+            ctx.inflight = 0;
             ctx.error = nullptr;
             throw;
         }
-        ctx.close();
+        ctx.finish_launch();
         detail::cur = nullptr;
         ctx.kernel = {};
     }
 };
+inline uint32_t activemask() {
+    return detail::context().warp().active;
+}
 inline void __syncthreads() {
     auto& c = detail::context();
     if (++c.arrived == c.count) {
         ++c.stats.barriers;
         c.arrived = 0;
-        for (unsigned i = 0; i < c.count; ++i)
-            if (i != c.id)
-                c.enqueue(i);
+        c.retired.clear();
+        c.enqueue_all(int(c.id));
     } else
         c.park();
 }
 inline void __syncwarp(uint32_t mask = ~0u) {
-    detail::context().sync(mask, 1, [](auto&, uint32_t) { ++detail::cur->stats.barriers; });
+    detail::context().sync(mask, 1, [](auto&, uint32_t m) {
+        auto& c = *detail::cur;
+        ++c.stats.barriers;
+        for (auto& r : c.retired)
+            if (r.writer / 32 == c.id / 32 && (m & (1u << (r.writer % 32))))
+                r.warp_visible |= m;
+    });
 }
 namespace detail {
 inline uint32_t vote(uint32_t mask, bool pred, int kind) {
@@ -591,20 +687,21 @@ template <class T> T shuffle(uint32_t mask, T x, unsigned arg, unsigned width, S
     auto& c = context();
     if (!width || width > 32 || (width & (width - 1)))
         throw std::invalid_argument("shuffle width");
-    unsigned i = c.lane(), base = i & ~(width - 1);
+    // shfl.sync reads only b[4:0].
+    unsigned i = c.lane(), base = i & ~(width - 1), bval = arg & 31u;
     auto& l = c.warp().lane[i];
     switch (mode) {
     case Shuffle::index:
-        l.source = base | (arg & (width - 1));
+        l.source = base | (bval & (width - 1));
         break;
     case Shuffle::butterfly:
-        l.source = (i ^ arg) < base + width ? (i ^ arg) : i;
+        l.source = (i ^ bval) < base + width ? (i ^ bval) : i;
         break;
     case Shuffle::up:
-        l.source = arg <= i - base ? i - arg : i;
+        l.source = bval <= i - base ? i - bval : i;
         break;
     case Shuffle::down:
-        l.source = arg < base + width - i ? i + arg : i;
+        l.source = bval < base + width - i ? i + bval : i;
         break;
     }
     std::memcpy(&l.value, &x, sizeof x);
@@ -695,8 +792,12 @@ inline void cp_async_ca(void* dst, const void* src, size_t bytes, bool pred = tr
         (pred && (!src || reinterpret_cast<uintptr_t>(src) % bytes)))
         throw std::invalid_argument("null or misaligned cp.async pointer");
     auto& c = detail::context();
+    auto addr = reinterpret_cast<uintptr_t>(dst);
+    c.check_smem_write(addr, bytes, c.id);
     auto& op = c.fiber().async.ops.emplace_back();
+    ++c.inflight;
     op.dst = dst;
+    op.addr = addr;
     op.bytes = bytes;
     if (pred)
         std::memcpy(op.data, src, bytes);
@@ -714,7 +815,8 @@ inline void cp_async_commit_group() {
 inline void cp_async_wait_group(int n) {
     if (n < 0)
         throw std::invalid_argument("negative wait_group");
-    detail::context().fiber().async.wait(size_t(n));
+    auto& c = detail::context();
+    c.fiber().async.wait(size_t(n), c.retired, c.id, c.inflight);
 }
 template <int N> void cp_async_wait_group() {
     static_assert(N >= 0);
@@ -726,28 +828,29 @@ inline void cp_async_wait_all() {
 }
 
 namespace detail {
-// One transaction per (at most) 128 bytes. Count additional distinct words
-// serviced by each bank, collapsing repeated addresses even after a conflict.
+// One wavefront per (at most) 128 bytes. Each bank serves one distinct word per
+// pass: count the extra words over all banks, and the replays of the worst bank.
 inline void banks(Warp& w, uint32_t mask, size_t bytes) {
     unsigned width = bytes <= 4 ? 32 : bytes <= 8 ? 16 : 8;
     for (unsigned base = 0; base < 32; base += width) {
-        uint32_t used = 0;
-        uintptr_t first[32], extra[64];
-        unsigned count = 0;
+        // A lane touches a bank at most once, so 32 ways suffice.
+        uintptr_t words[32][32];
+        unsigned ways[32]{}, max_ways = 0;
         for (unsigned i = base; i < base + width; ++i)
             if (mask & (1u << i)) {
                 uintptr_t a = w.lane[i].address;
                 for (uintptr_t word = a / 4; word <= (a + bytes - 1) / 4; ++word) {
-                    unsigned b = word % 32;
-                    if (!(used & (1u << b))) {
-                        first[b] = word;
-                        used |= 1u << b;
-                    } else if (first[b] != word &&
-                               std::find(extra, extra + count, word) == extra + count)
-                        extra[count++] = word;
+                    auto& bank = words[word % 32];
+                    auto& n = ways[word % 32];
+                    if (std::find(bank, bank + n, word) != bank + n)
+                        continue;
+                    bank[n++] = word;
+                    max_ways = (std::max)(max_ways, n);
+                    cur->stats.total_bank_conflicts += n > 1;
                 }
             }
-        cur->stats.total_bank_conflicts += count;
+        if (max_ways)
+            cur->stats.wavefront_replays += max_ways - 1;
     }
 }
 template <unsigned S, bool Trans> void load(uint32_t (&d)[S], const void* row) {
@@ -760,6 +863,8 @@ template <unsigned S, bool Trans> void load(uint32_t (&d)[S], const void* row) {
         throw std::invalid_argument("ldmatrix row alignment");
     l.dst = d;
     c.sync(~0u, 20 + S + int(Trans) * 5, [](Warp& w, uint32_t) {
+        for (unsigned q = 0; q < 8 * S; ++q)
+            cur->check_smem_read(w.lane[q].address, 16, cur->id & ~31u, ~0u);
         ++cur->stats.ldmatrix;
         banks(w, ~0u >> (32 - 8 * S), 16);
         for (unsigned s = 0; s < S; ++s) {
@@ -785,10 +890,19 @@ inline void check_warp_smem_access(const void* base, const void* ptr, size_t byt
                                    uint32_t mask = ~0u) {
     if (!bytes || bytes > 16 || (bytes & (bytes - 1)))
         throw std::invalid_argument("access width");
+    auto b = reinterpret_cast<uintptr_t>(base), p = reinterpret_cast<uintptr_t>(ptr);
+    if (!base || !ptr || p < b || p % bytes)
+        throw std::invalid_argument("null, out-of-range or misaligned shared pointer");
     auto& c = detail::context();
-    c.warp().lane[c.lane()].address =
-        reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(base);
-    c.sync(mask, 32 + int(bytes), [bytes](auto& w, uint32_t m) { detail::banks(w, m, bytes); });
+    c.warp().lane[c.lane()].address = p - b;
+    c.sync(mask, 32 + int(bytes), [bytes, b](auto& w, uint32_t m) {
+        auto& ctx = *detail::cur;
+        for (auto a = m; a; a &= a - 1) {
+            unsigned i = detail::first_lane(a);
+            ctx.check_smem_read(b + w.lane[i].address, bytes, (ctx.id & ~31u) + i, 0);
+        }
+        detail::banks(w, m, bytes);
+    });
 }
 #define PTX_SIM_LOAD(S, SUFFIX, TRANS)                                                             \
     inline void ldmatrix_sync_m8n8_x##S##SUFFIX(uint32_t (&d)[S], const void* p) {                 \
@@ -900,6 +1014,8 @@ PTX_SIM_INT(32, s8, u8, 2)
 PTX_SIM_INT(32, u8, s8, 2)
 PTX_SIM_INT(32, u8, u8, 2)
 PTX_SIM_INT(64, s4, s4, 2)
+PTX_SIM_INT(64, s4, u4, 2)
+PTX_SIM_INT(64, u4, s4, 2)
 PTX_SIM_INT(64, u4, u4, 2)
 #undef PTX_SIM_INT
 
